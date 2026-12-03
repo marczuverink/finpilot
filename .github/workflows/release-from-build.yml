@@ -1,8 +1,9 @@
 name: Reusable Release
 # Local copy of projectbluefin/actions/.github/workflows/reusable-release.yml
-# pinned at 41992083f437357010da2ea072ef353d982ae369 (v1). Finpilot calls this
-# only in image-release (artifact) mode. It differs from the pinned reusable in
-# three ways, all to bind the SBOM to the exact promoted image (finpilot #681):
+# copied from reusable-release.yml at 41992083f437357010da2ea072ef353d982ae369 (v1);
+# the expanded action references below track the current pin. Finpilot calls this
+# only in image-release (artifact) mode. It differs from that upstream copy in
+# four ways, all to bind the SBOM to the exact promoted image (finpilot #681):
 #   * the $/ self-repo action references below are expanded to the pinned
 #     projectbluefin/actions SHA, because this file owns no bootc-build actions;
 #   * the build run is selected by the promoted digest, resolved here via
@@ -11,7 +12,9 @@ name: Reusable Release
 #     by digest), not by the newest successful build, so a later build cannot
 #     have its SBOM attached to an older released image;
 #   * a missing or unbound SBOM fails the run instead of falling back to an
-#     empty inventory.
+#     empty inventory;
+#   * release notes use the digest bound to the SBOM, and inline releases fail
+#     if the image digest cannot be resolved and validated.
 # Supports three modes:
 #   1. Image release (artifact) — find build run, download uploaded SBOM artifact, create release
 #   2. Image release (inline)   — generate SBOM inline with Syft from the live image tag, create release
@@ -346,6 +349,7 @@ jobs:
             fi
             if [[ "$(<"${candidate}/image-digest")" == "${EXPECTED_DIGEST}" ]]; then
               echo "run_id=${run_id}" >> "$GITHUB_OUTPUT"
+              echo "digest=${EXPECTED_DIGEST}" >> "$GITHUB_OUTPUT"
               exit 0
             fi
           done < <(jq -r '.[].databaseId' <<<"${runs}")
@@ -384,13 +388,17 @@ jobs:
         env:
           IMAGE: ${{ needs.normalize-image.outputs.image }}
           STREAM_NAME: ${{ inputs.stream_name }}
+          MATCHED_DIGEST: ${{ steps.build_run.outputs.digest }}
         run: |
           set -euo pipefail
-          DIGEST=$(skopeo inspect --format '{{.Digest}}' \
-            "docker://${IMAGE}:${STREAM_NAME}" 2>/dev/null || echo "")
+          DIGEST="${MATCHED_DIGEST}"
           if [[ -z "${DIGEST}" ]]; then
-            echo "::warning::Could not fetch digest for ${IMAGE}:${STREAM_NAME} — using placeholder"
-            DIGEST="sha256:unknown"
+            DIGEST="$(skopeo inspect --format '{{.Digest}}' \
+              "docker://${IMAGE}:${STREAM_NAME}" 2>/dev/null || true)"
+          fi
+          if [[ ! "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Could not resolve a valid digest for ${IMAGE}:${STREAM_NAME}"
+            exit 1
           fi
           echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
 
@@ -430,7 +438,7 @@ jobs:
           path: sbom-current
 
       - name: Create release
-        uses: projectbluefin/actions/bootc-build/create-release@da0469cf14f4b714f3756fe66454a207459924e9 # v1
+        uses: projectbluefin/actions/bootc-build/create-release@77f7875f1b510aa8b1c8c9e1df3ed2fa4cb41153 # v1
         with:
           sbom-path: sbom-current/${{ steps.image_name.outputs.image_name }}.sbom.json
           tag: ${{ steps.meta.outputs.tag }}
@@ -466,7 +474,7 @@ jobs:
 
       - name: Generate release notes
         id: release-notes
-        uses: projectbluefin/actions/bootc-build/generate-release-notes@da0469cf14f4b714f3756fe66454a207459924e9 # v1
+        uses: projectbluefin/actions/bootc-build/generate-release-notes@77f7875f1b510aa8b1c8c9e1df3ed2fa4cb41153 # v1
         with:
           tag: ${{ inputs.tag }}
           output-file: CHANGELOG.md

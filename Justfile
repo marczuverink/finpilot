@@ -2,7 +2,7 @@ export IMAGE_NAME := env("IMAGE_NAME", "finpilot")
 export DEFAULT_TAG := env("DEFAULT_TAG", "stable")
 export PODMAN := env("PODMAN", "podman")
 export REPO_ORG := env("GITHUB_REPOSITORY_OWNER", "projectbluefin")
-export bib_image := env("BIB_IMAGE", "ghcr.io/osbuild/bootc-image-builder:latest@sha256:b2f639986cb1cad3dae1de76ded19c081ce4699b053115296c7460919d2edf47")
+export bib_image := env("BIB_IMAGE", "ghcr.io/osbuild/bootc-image-builder:latest@sha256:c4107657407beac537f5aacaf322d83bfcac567895438886e80599974050a8c9")
 export qemu_image := env("QEMU_IMAGE", "ghcr.io/qemus/qemu:7.50@sha256:e7f6fda52503a546fd649670ba46e4bc23dc6dcef275bc3fac48877fbbc430df")
 export vm_ram := env("VM_RAM", "8192")
 export vm_cpus := env("VM_CPUS", "4")
@@ -158,9 +158,12 @@ build $target_image=IMAGE_NAME $tag=DEFAULT_TAG:
         exit 1
     fi
 
-    # Image identity, resolved once: an explicit IMAGE_VENDOR wins, otherwise
-    # fall back to the repository owner GitHub Actions supplies.
-    image_vendor="${IMAGE_VENDOR:-${REPO_ORG}}"
+    # Image identity, resolved once: an explicit IMAGE_VENDOR wins, then the
+    # repository owner GitHub Actions supplies, then the Containerfile's
+    # ARG IMAGE_VENDOR, which is what a local build of a copy of the template
+    # uses. projectbluefin is the last resort for a Containerfile without it.
+    containerfile_vendor=$(sed -n 's/^ARG IMAGE_VENDOR="\(.*\)"$/\1/p' Containerfile | head -n1)
+    image_vendor="${IMAGE_VENDOR:-${GITHUB_REPOSITORY_OWNER:-${containerfile_vendor:-projectbluefin}}}"
 
     # target_image names the local image, and the VM recipes pass it with a
     # `localhost/` prefix. The identity must not carry that prefix: image-info
@@ -330,7 +333,8 @@ _rootful_load_image $target_image=IMAGE_NAME $tag=DEFAULT_TAG:
         ID=$(just sudoif podman images -q --filter reference="${target_image}:${tag}")
         if [[ "$ID" != "$USER_IMG_ID" ]]; then
             # If the image ID is not found or different from user, copy the image from user podman to root podman
-            COPYTMP=$(mktemp -p "${PWD}" -d -t _build_podman_scp.XXXXXXXXXX)
+            # Omit `-t` so GNU mktemp honours `-p "${PWD}"` even when TMPDIR is set.
+            COPYTMP=$(mktemp -p "${PWD}" -d _build_podman_scp.XXXXXXXXXX)
             just sudoif TMPDIR=${COPYTMP} podman image scp ${UID}@localhost::"${target_image}:${tag}" root@localhost::"${target_image}:${tag}"
             rm -rf "${COPYTMP}"
         fi
@@ -367,7 +371,8 @@ _build-bib $target_image $tag $type $config: (_rootful_load_image target_image t
         just sudoif podman tag "${target_image}:${tag}" "${build_image}"
     fi
 
-    BUILDTMP=$(mktemp -p "${PWD}" -d -t _build-bib.XXXXXXXXXX)
+    # Omit `-t` so GNU mktemp honours `-p "${PWD}"` even when TMPDIR is set.
+    BUILDTMP=$(mktemp -p "${PWD}" -d _build-bib.XXXXXXXXXX)
     # This script exits on the first error, so a failed build would otherwise
     # leave the image BIB already wrote inside BUILDTMP behind in the repo root.
     trap 'sudo rm -rf "${BUILDTMP}"' EXIT
@@ -503,9 +508,10 @@ _run-vm $target_image $tag $type:
     trap 'rm -f "${ovmf_vars}"' EXIT
 
     # 2222 is the conventional host port for the guest's sshd, but it is only
-    # free until the first VM takes it.
+    # free until the first VM takes it. Avoid `grep -q` under pipefail: exiting
+    # on the first match can SIGPIPE `ss` and stop the loop on a busy port.
     ssh_port=2222
-    while ss -tunalp 2>/dev/null | grep -q ":${ssh_port} "; do
+    while ss -tunalp 2>/dev/null | grep ":${ssh_port} " >/dev/null; do
         ssh_port=$(( ssh_port + 1 ))
     done
 
@@ -581,8 +587,10 @@ _run-vm-container $type $artifact:
             ;;
     esac
 
+    # Avoid `grep -q` under pipefail: exiting on the first match can SIGPIPE
+    # `ss` and stop the loop on a busy port.
     port=8006
-    while ss -tunalp 2>/dev/null | grep -q ":${port} "; do
+    while ss -tunalp 2>/dev/null | grep ":${port} " >/dev/null; do
         port=$(( port + 1 ))
     done
     echo "==> Web console: http://localhost:${port}"

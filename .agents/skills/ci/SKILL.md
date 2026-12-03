@@ -13,7 +13,7 @@ description: >-
 |---|---|---|
 | `build-image.yml` | push to `main` or `stable`, dispatch | Builds, signs, and pushes the image. |
 | `execute-release.yml` | push to `stable` | Promotes the candidate digest. Does not rebuild. |
-| `promote-main-to-stable.yml` | daily schedule, dispatch | Opens the squash promotion PR and runs the release gate on it. |
+| `promote-main-to-stable.yml` | completed `build-image.yml` run on `main`, daily schedule, dispatch | Opens the squash promotion PR and runs the release gate on it. |
 | `pr-validation.yml` | pull request | The `validate` check: shellcheck and hadolint. |
 | `pr-build.yml` | pull request, merge queue | The `PR image build` check: builds the image (no push, no signing) and runs the same package scan as main, failing on a broken scan, when the Containerfile, Justfile, `.dockerignore`, `build/`, `custom/`, `build-image.yml` or the workflow itself changes; passes in seconds otherwise. |
 | `validate-brewfiles.yml` | pull request, merge queue | The `Validate Brewfiles` check: Brewfiles, without evaluating them. |
@@ -73,6 +73,9 @@ describes the exact digest that is pushed. The artifact includes an image-digest
 file. The local release-from-build.yml consumer selects a successful build whose
 artifact matches the promoted digest and stops release publication if no match
 is retained or its download fails. There is no empty-SBOM fallback on this path.
+The release notes use the same matched digest, rather than looking up the
+mutable tag again. Inline mode resolves it separately and refuses to publish
+when the lookup fails or returns a malformed digest.
 A build-time scan failure does not fail the build: the SBOM steps are
 `continue-on-error`, each runs only after the previous one succeeded, so the
 image is still pushed and signed, no partial artifact is uploaded, and the
@@ -126,6 +129,13 @@ tag in `Containerfile` by hand when the next major is released and validated.
 A major's pull request also gets the `needs-owner-merge` label. `automerge: false`
 only stops Renovate; a merge bot can still merge the pull request once checks pass.
 projectbluefin's hive honours that label and leaves the merge to the owner.
+The release workflows (`build-image.yml`, `execute-release.yml`, and
+`promote-main-to-stable.yml`) are kept on their own `release-workflows-` branch
+and always use `automerge: false`; the hive handles their updates as human-merge
+paths, with one exception: it merges a pin-only update (a SHA or digest pin
+bump) once checks pass. Anything else, a major included, waits for a person.
+The same pin-only exception applies to hive updates, even when they are not
+Renovate pull requests.
 
 Renovate needs the `RENOVATE_TOKEN` secret and auto-merge enabled. Both are
 onboarding steps. The secret is optional: with it unset the workflow logs a skip
@@ -166,10 +176,35 @@ mirror; the per-call timeouts only fire on inactivity.
 ## Skipped cases pass the job
 
 bats reports a skipped case as `ok … # skip`, so `unit-tests.yml` stays green
-when a whole file skips. `ubuntu-latest` has no unprivileged user namespaces, so
-a case gated on `unshare -r` never runs in CI. Stub privileged commands on PATH
-instead: `sudoif` resolves `sudo` with `command -v` and the recipes call it by
-name, so one recording stub catches both, and setting `SUDO_USER`
+when a whole file skips. Ubuntu's AppArmor restriction blocks unprivileged
+user namespaces by default. `unit-tests.yml` lifts that restriction on its
+ephemeral runner before the suite and checks that `unshare -rm` can mount a
+tmpfs; failure stops the job rather than silently skipping VM launch coverage.
+The `run-vm` cases need that isolation for tmpfs mounts over firmware paths and
+`/dev/kvm`. Check the test log for `# skip unprivileged user namespaces are
+unavailable` after changing the runner or namespace setup; none should appear.
+
+Prefer stubbing privileged commands on PATH when absolute paths do not require
+mount isolation: `sudoif` resolves `sudo` with `command -v` and the recipes call
+it by name, so one recording stub catches both, and setting `SUDO_USER`
 short-circuits `_rootful_load_image`. The installer-build file was
-namespace-gated and skipped all 24 cases until issue #660. Only the `run-vm`
-cases still need a namespace, for the tmpfs over firmware paths.
+namespace-gated and skipped all 24 cases until issue #660.
+
+## Assertions that cannot fail
+
+bash exempts a `!`-negated command from `set -e`, so a bare `! grep …` that is
+not the last command of a bats case never fails it. Three such lines in
+`tests/contract/sbom-digest-binding_test.bats` were inert until #868. Write
+`run grep …` then `[ "$status" -eq 1 ]` instead: `run` records the exit code
+in `$status` without failing, so the following `[ "$status" -eq 1 ]` is what
+fails the case.
+
+Two traps follow when the assertion reads a workflow file.
+
+- Match the flag, not the command line. `gh run list` spans three lines in
+  `release-from-build.yml`, so `grep 'gh run list.*--limit 1'` never matches
+  anything; match `--limit 1` alone, excluding `--limit 100`.
+- A stub has to honour the argument it models. A stub `gh` that returns every
+  run whatever `--limit` says cannot catch a workflow narrowed to the newest
+  run, so the behavioural case passes on the same mutant the textual one
+  guards. Parse the flag in the stub and vary the output.
